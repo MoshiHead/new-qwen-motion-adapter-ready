@@ -517,6 +517,12 @@ md("n2-17", r'''
 Trains the real model for a few steps on a tiny synthetic dataset with **all GPUs**, then resumes it,
 so a DDP / NCCL / memory problem shows up in minutes instead of hours. Uses `runs/_smoke` and
 `data/_smoke`, deleted afterwards.
+
+Before multi-GPU training, `scripts/train.sh` checks that the GPUs can talk to each other (about 20 s,
+up to ~1 min per failing setting). Many cloud pods hang in NCCL's direct GPU-to-GPU path, so it tries
+default NCCL → `NCCL_P2P_DISABLE=1` → `+ NCCL_SHM_DISABLE=1` → gloo, uses the first that works
+(remembered for this pod in `logs/train/dist_choice.txt`) and falls back to one GPU if none does.
+Details: `logs/train/dist_check.log`.
 '''),
 code("n2-18", r'''
 if SMOKE_TEST:
@@ -676,7 +682,7 @@ md("n2-36", r'''
 |---|---|
 | `no dataset in ...` | run Notebook 1 first, or set `DATA_DIR` to its `data/teacher` folder (same network volume) |
 | `Mimi ... MISMATCH` | use the same `weights/mimi.safetensors` as Notebook 1, or `bash scripts/features.sh --force` |
-| smoke test fails with NCCL errors | try `GPUS = "0"` (single GPU) to train now; report `logs/train/train.out` |
+| smoke test fails with NCCL errors / timeouts | `scripts/train.sh` picks a working GPU-communication setting automatically (see `logs/train/dist_check.log`); to force one: `NCCL_P2P_DISABLE=1`, `DIST_BACKEND=gloo`, or `GPUS = "0"` (single GPU) |
 | CUDA OOM | lower `BATCH` (e.g. 16); with N GPUs the global batch is N × `BATCH` |
 | training stopped (pod restart, crash) | re-run section 9: it resumes from `checkpoints/latest.pt` |
 | `free_nmse` rising while `val_loss` falls | normal early on (scheduled sampling starts at 3000); `final.pt` is the best free-running checkpoint |

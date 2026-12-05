@@ -73,13 +73,18 @@ class Dist:
             self.device = torch.device("cuda", self.local)
         else:
             self.device = torch.device("cpu")
+        # DIST_BACKEND (set by scripts/train.sh after qwen_avatar.dist_check) may force gloo on pods
+        # where NCCL cannot talk between the GPUs; gloo works with CUDA tensors and DDP too.
+        self.backend = os.environ.get("DIST_BACKEND") or ("nccl" if use_cuda else "gloo")
         if self.world > 1:
-            dist.init_process_group("nccl" if use_cuda else "gloo")
+            import datetime
+            dist.init_process_group(self.backend, timeout=datetime.timedelta(
+                minutes=float(os.environ.get("DIST_TIMEOUT_MIN", "30"))))
         self.main = self.rank == 0
 
     def barrier(self):
         if self.world > 1:
-            if self.device.type == "cuda":
+            if self.backend == "nccl":
                 dist.barrier(device_ids=[self.local])
             else:
                 dist.barrier()

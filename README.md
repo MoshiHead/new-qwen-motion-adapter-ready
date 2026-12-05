@@ -38,7 +38,7 @@ Both notebooks clone this repository, install everything, use **all GPUs** autom
 | question prompts (Qwen3-TTS) | one TTS process per GPU, questions sharded | existing files kept |
 | teacher generation | one PersonaPlex worker per GPU (2 on ≥ 70 GB cards), supervised, global speech-hours target | sessions written atomically; completed ones count; crashed workers restart |
 | features | one extraction shard per GPU | only missing sessions |
-| adapter training | DistributedDataParallel (torchrun), lr × √N, schedule in samples | `checkpoints/latest.pt` every 1000 base steps, also across a different GPU count |
+| adapter training | DistributedDataParallel (torchrun), lr × √N, schedule in samples; a GPU-communication check first picks default NCCL, `NCCL_P2P_DISABLE=1`, gloo or 1 GPU (cloud pods often hang in NCCL P2P) | `checkpoints/latest.pt` every 1000 base steps, also across a different GPU count |
 | avatar service | one GPU | – |
 
 ## Layout
