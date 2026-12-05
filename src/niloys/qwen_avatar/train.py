@@ -370,6 +370,8 @@ def batch_tensors(batch, model, args, device):
 
 # ---------------------------------------------------------------- evaluation
 
+SCORE_KIND = "free_nmse_clean_aug_mean_v2"    # how best.pt is chosen (stored in checkpoints)
+
 def _lag_frames(p: np.ndarray, y: np.ndarray, max_lag: int = 8) -> int:
     """Lag (25 fps frames) maximising correlation of motion speed; >0: prediction is late."""
     vp = np.linalg.norm(np.diff(p, axis=0), axis=-1)
@@ -402,10 +404,34 @@ def _metrics(pred: np.ndarray, y: np.ndarray, mask: np.ndarray) -> dict:
 
 
 @torch.no_grad()
-def evaluate(model, sessions, k, L, pad, device, max_steps=2000, free_sessions=4, variant=0):
+def _free_run(model, xs, device, chunk=32):
+    """Free-running (runtime-like) motion for several sessions at once.
+
+    xs: list of [n_i, F] inputs. Sessions are run as one batch (padded at the END, which cannot
+    change earlier outputs of the causal model), so every validation session can be scored
+    without one step() loop per session. Returns a list of [n_i, 2, 32] arrays."""
+    outs = []
+    for c0 in range(0, len(xs), chunk):
+        group = xs[c0:c0 + chunk]
+        nmax = max(x.shape[0] for x in group)
+        X = torch.zeros(len(group), nmax, group[0].shape[1], device=device)
+        for b, x in enumerate(group):
+            X[b, :x.shape[0]] = x
+        st = model.init_state(len(group), device, torch.float32)
+        fr = torch.stack([model.step(X[:, t], st) for t in range(nmax)], 1).float().cpu().numpy()
+        outs += [fr[b, :x.shape[0]] for b, x in enumerate(group)]
+    return outs
+
+
+@torch.no_grad()
+def evaluate(model, sessions, k, L, pad, device, max_steps=2000, free_sessions=None, variant=0,
+             teacher_forced=True):
+    """tf_*: teacher-forced (previous TRUE motion fed back); free_*: free-running, exactly as at
+    runtime, on every validation session (free_sessions=None) unless limited."""
     was_training = model.training
     model.eval()
     tf_all, fr_all, lags = [], [], []
+    free_x, free_lab = [], []
     for si, s in enumerate(sessions):
         n = min(s.n, max_steps)
         if n <= L + 8:
@@ -415,18 +441,20 @@ def evaluate(model, sessions, k, L, pad, device, max_steps=2000, free_sessions=4
         j = np.arange(n) - L
         valid = j >= 0
         y = (torch.from_numpy(s.motion[np.clip(j, 0, s.n - 1)]).to(device) - model.motion_mean) / model.motion_std
-        prev = torch.from_numpy(s.motion[np.clip(j - 1, 0, s.n - 1)].reshape(n, 64)).to(device)
-        prev_n = (prev - model.motion_mean.repeat(2)) / model.motion_std.repeat(2)
-        prev_n[torch.from_numpy(j - 1 < 0).to(device)] = 0.0
-        out = model(x, prev_n[None])[0][0]
         yy = y.cpu().numpy()
         speech = s.speech[np.clip(j, 0, s.n - 1)] & valid
-        tf_all.append((out.float().cpu().numpy(), yy, valid, speech))
-        if si < free_sessions:
-            st = model.init_state(1, device, torch.float32)
-            fr = torch.stack([model.step(x[:, t], st)[0] for t in range(n)]).float().cpu().numpy()
-            fr_all.append((fr, yy, valid, speech))
-            lags.append(_lag_frames(fr[valid].reshape(-1, 32), yy[valid].reshape(-1, 32)))
+        if teacher_forced:
+            prev = torch.from_numpy(s.motion[np.clip(j - 1, 0, s.n - 1)].reshape(n, 64)).to(device)
+            prev_n = (prev - model.motion_mean.repeat(2)) / model.motion_std.repeat(2)
+            prev_n[torch.from_numpy(j - 1 < 0).to(device)] = 0.0
+            out = model(x, prev_n[None])[0][0]
+            tf_all.append((out.float().cpu().numpy(), yy, valid, speech))
+        if free_sessions is None or len(free_x) < free_sessions:
+            free_x.append(x[0])
+            free_lab.append((yy, valid, speech))
+    for fr, (yy, valid, speech) in zip(_free_run(model, free_x, device), free_lab):
+        fr_all.append((fr, yy, valid, speech))
+        lags.append(_lag_frames(fr[valid].reshape(-1, 32), yy[valid].reshape(-1, 32)))
 
     def pool(items, use_speech=False):
         if not items:
@@ -444,7 +472,7 @@ def evaluate(model, sessions, k, L, pad, device, max_steps=2000, free_sessions=4
           "free_speech_nmse": frs.get("nmse", float("nan")),
           "free_speech_amp": frs.get("amp", float("nan")),
           "lag_frames_median": float(np.median(lags)) if lags else float("nan"),
-          "sessions": len(tf_all)}
+          "sessions": max(len(tf_all), len(fr_all))}
     amp = ev["free_speech_amp"] if math.isfinite(ev["free_speech_amp"]) else ev["free_amp"]
     ev["suggested_gain"] = float(np.clip(1.0 / amp, 1.0, 1.5)) if math.isfinite(amp) and amp > 0 else 1.0
     model.train(was_training)
@@ -571,6 +599,8 @@ def main():
 
     device = D.device
     n_var = len(feat_spec.get("variants") or [1])
+    aug_names = [i for i, v in enumerate(feat_spec.get("variants") or []) if str(v).startswith("aug")]
+    aug_variant = aug_names[0] if aug_names else None
     names = list_sessions(data)
     train_names, val_names = split(names, args.val_pct)
     resume_path = find_resume(args, out_dir)
@@ -617,6 +647,8 @@ def main():
         opt.load_state_dict(ck["opt"])
         samples, opt_step = int(ck["samples"]), int(ck["opt_step"])
         best, elapsed_prev, best_ev = float(ck["best"]), float(ck.get("elapsed", 0.0)), ck.get("best_ev", {})
+        if ck.get("score_kind") != SCORE_KIND:      # best was scored differently: let the next eval set it
+            best, best_ev = float("inf"), {}
 
     # find_unused_parameters only if some parameter really gets no gradient
     probe_unused = False
@@ -683,7 +715,7 @@ def main():
     def save_state(tag_step):
         state = {"model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
                  "opt": opt.state_dict(), "samples": samples, "opt_step": opt_step, "best": best,
-                 "best_ev": best_ev, "pad": [float(v) for v in pad], "he_var": he_var,
+                 "best_ev": best_ev, "score_kind": SCORE_KIND, "pad": [float(v) for v in pad], "he_var": he_var,
                  "elapsed": elapsed_prev + time.time() - t0, "world": world, "init": args.init,
                  "args": vars(args), "cfg": dataclasses.asdict(cfg)}
         ckd = out_dir / "checkpoints"
@@ -753,6 +785,13 @@ def main():
         if do_eval:
             if D.main:
                 ev = evaluate(model, val_s, args.context, args.lookahead, pad, device)
+                if aug_variant is not None:
+                    # robustness: the same sessions with a pitch/EQ-changed voice (the runtime voice
+                    # is Qwen3-TTS, not the teacher's), free-running only
+                    ea = evaluate(model, val_s, args.context, args.lookahead, pad, device,
+                                  variant=aug_variant, teacher_forced=False)
+                    ev.update({"aug_free_nmse": ea["free_nmse"], "aug_free_corr": ea["free_corr"],
+                               "aug_free_amp": ea["free_amp"], "aug_lag_frames_median": ea["lag_frames_median"]})
                 ev.update(val_loss(model, val_batches, a_val, device, he_var) if val_batches else {})
                 log("eval base step %d %s" % (u, json.dumps({k_: round(v_, 4) if isinstance(v_, float) else v_
                                                              for k_, v_ in ev.items()})))
@@ -760,10 +799,15 @@ def main():
                 pack = deploy_pack(model, cfg, int(u), ev, args, pad, feat_spec)
                 atomic_torch_save(pack, out_dir / "last.pt")
                 score = ev["free_nmse"] if math.isfinite(ev["free_nmse"]) else ev["tf_nmse"]
+                if math.isfinite(ev.get("aug_free_nmse", float("nan"))):
+                    score = 0.5 * (score + ev["aug_free_nmse"])      # clean and changed-voice alike
+                ev["select_score"] = score
                 if score < best:
                     best, best_ev = score, ev
                     atomic_torch_save(pack, out_dir / "best.pt")
-                    log(f"new best free_nmse={score:.4f} -> {out_dir / 'best.pt'}")
+                    log(f"new best score={score:.4f} (free_nmse clean {ev['free_nmse']:.4f}"
+                        + (f", changed voice {ev['aug_free_nmse']:.4f}" if "aug_free_nmse" in ev else "")
+                        + f") -> {out_dir / 'best.pt'}")
             D.barrier()
         if crossed(u_prev, u, args.ckpt_every) or samples >= total:
             if D.main:
@@ -783,7 +827,7 @@ def main():
                    "train_time_s": elapsed_prev + time.time() - t0, "world": world,
                    "created": time.strftime("%Y-%m-%d %H:%M:%S")}
         atomic_write_text(out_dir / "adapter_info.json", json.dumps(summary, indent=1))
-        log(f"done: best free_nmse={best:.4f}; final adapter -> {final} (gain {info['suggested_gain']:.2f}); "
+        log(f"done: best score={best:.4f} (free_nmse {best_ev.get('free_nmse', float('nan')):.4f}); final adapter -> {final} (gain {info['suggested_gain']:.2f}); "
             f"total training time {fmt_s(summary['train_time_s'])}")
     D.barrier()
     D.close()

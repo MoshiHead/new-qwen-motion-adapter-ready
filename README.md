@@ -25,10 +25,14 @@ training data (offline only)
 3. Upload and run **`notebooks/01_generate_dataset.ipynb`** top to bottom → `data/teacher/`.
 4. Run **`notebooks/02_train_adapter.ipynb`** (same volume) → `runs/adapter/final.pt`, verified
    against the real-time service.
-5. Connect the Qwen assistant: `integration/qwen_duplex/README.md`
-   (`AVATAR_ORIGIN=ws://127.0.0.1:8999`).
+5. **Stream:** run **`notebooks/03_stream_avatar_assistant.ipynb`** on a pod with one ≥ 24 GB GPU
+   (or two GPUs), ≥ 80 GB volume and HTTP port 8998 exposed. It installs the Qwen ("Aiden") voice
+   assistant and this project, downloads the trained adapter from Hugging Face
+   (`Darknsu/qwen-motion-adapter-v1` → `final.pt`, checksum-verified), starts the avatar service,
+   checks it with Aiden's own voice, starts Aiden connected to it and prints the URL: you talk, the
+   avatar answers with lip-synced video. Manual wiring: `integration/qwen_duplex/README.md`.
 
-Both notebooks clone this repository, install everything, use **all GPUs** automatically, log to
+Notebooks 1 and 2 clone this repository, install everything, use **all GPUs** automatically, log to
 `logs/` and resume after any interruption by simply running them again.
 
 ## What uses the GPUs, and how
@@ -46,6 +50,7 @@ Both notebooks clone this repository, install everything, use **all GPUs** autom
 ```
 notebooks/01_generate_dataset.ipynb   dataset generation (RunPod)
 notebooks/02_train_adapter.ipynb      adapter training + verification (RunPod)
+notebooks/03_stream_avatar_assistant.ipynb  Aiden voice assistant + avatar, live (RunPod)
 scripts/
   setup_env.sh          Python 3.10 env in ./env (torch 2.8 / CUDA 12.8 + pinned production packages)
   prepare_teacher.sh    PersonaPlex + avatar weights, GPU probe, TensorRT decoder (needs HF_TOKEN)
@@ -67,6 +72,8 @@ src/niloys/*.py         production fast paths (int4 trunk, parallel depformer, M
 src/imtalker/           IMTalker live-pipeline code the teacher imports
 src/moshi_pkg/          the PersonaPlex moshi package (also provides Mimi)
 tools/                  GPU probe, TensorRT builder, prompt synthesis, test question, live-server test
+tools/dev/              notebook generators (edit these, not the .ipynb): make_notebooks.py (01, 02),
+                        make_stream_notebook.py (03, built from the Qwen repo's aiden_runpod.ipynb)
 integration/qwen_duplex the Qwen assistant files that talk to the avatar service (+ apply script)
 ```
 
