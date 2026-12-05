@@ -1,0 +1,1 @@
+# new-qwen-motion-adapter-ready
