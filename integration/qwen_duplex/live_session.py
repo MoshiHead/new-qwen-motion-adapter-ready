@@ -1246,6 +1246,7 @@ class Demo:
         self.session_key = (hmac.new(access_code.encode(), b'aiden-demo-cookie-v1', 'sha256').hexdigest()
                             if access_code else None)
         self.avatar = AvatarSink(avatar_origin, self._avatar_relay) if avatar_origin else None
+        self._admit = None             # asyncio.Lock, created in the server's event loop
 
     async def _avatar_relay(self, packet):
         """Service packets are already browser-ready (ADAV | epoch | AV01)."""
@@ -1296,10 +1297,33 @@ class Demo:
     async def ws(self, request):
         if not self.authorized(request) or not self.valid_origin(request):
             raise web.HTTPForbidden()
-        if self.connection:
-            raise web.HTTPServiceUnavailable(text='Aiden already has an active demo session.')
-        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384)
-        self.log = open_log()
+        # One session at a time. A new authorised connection REPLACES the current one (the
+        # old page gets close code 4000) instead of being refused: a reloaded tab, a dropped
+        # network or the page's Reconnect button otherwise found the server "busy" until the
+        # stale socket timed out (up to 40 s of heartbeats).
+        if self._admit is None:
+            self._admit = asyncio.Lock()
+        async with self._admit:
+            old = self.connection
+            if old is not None:
+                print('SESSION replaced by a new connection', flush=True)
+                try:
+                    await asyncio.wait_for(old.ws.close(code=4000, message=b'replaced by a new session'), 3)
+                except Exception:
+                    pass
+                for _ in range(100):                 # its handler cancels its reply and cleans up
+                    if self.connection is not old:
+                        break
+                    await asyncio.sleep(0.05)
+                if self.connection is old:
+                    raise web.HTTPServiceUnavailable(text='Aiden is still closing the previous session; retry.')
+            ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384)
+            self.log = open_log()
+            conn = self.connection = Connection(self, ws)
+        self._open_session(request, ws)
+        return await self._serve(conn, ws, request)
+
+    def _open_session(self, request, ws):
         brain_info = dict(getattr(getattr(self, 'brain', None), 'info', {}) or {})
         self.log.event('SESSION', 'opened',
                        user_agent=request.headers.get('User-Agent', '')[:200],
@@ -1308,7 +1332,8 @@ class Demo:
                        thinker_yield=THINKER_YIELD, brain=brain_info)
         if getattr(self.log, 'text_path', None):
             print(f'CONVO_LOG {self.log.text_path}', flush=True)
-        conn = self.connection = Connection(self, ws)
+
+    async def _serve(self, conn, ws, request):
         try:
             await ws.prepare(request)
             if self.avatar:

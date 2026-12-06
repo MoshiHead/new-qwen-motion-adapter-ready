@@ -563,7 +563,15 @@ def main():
     gpu = gpu_monitor.init('thinker', sample_devices=True)
     if gpu.enabled:
         print(f'GPU logs: {gpu.dir}', flush=True)
-    app_state = Demo((HERE / 'page.html').read_text(encoding='utf-8'), args.ckpt, args.tool_delay,
+    # AIDEN_PAGE selects the browser page: page.html (console: transcript, metrics, debug
+    # panel; the default) or avatar_page.html (only the avatar, with Start/Stop/Reconnect).
+    page_name = os.environ.get('AIDEN_PAGE', '').strip() or 'page.html'
+    page_file = HERE / Path(page_name).name
+    if not page_file.is_file():
+        print(f'NOTE: AIDEN_PAGE={page_name!r} not found in {HERE}; serving page.html', flush=True)
+        page_file = HERE / 'page.html'
+    print(f'PAGE {page_file.name}', flush=True)
+    app_state = Demo(page_file.read_text(encoding='utf-8'), args.ckpt, args.tool_delay,
                      public_origin=args.public_origin, access_code=access_code,
                      web_search=TavilySearch(tavily_key, live=needs_live_data) if tavily_key else None,
                      avatar_origin=args.avatar_origin or None)

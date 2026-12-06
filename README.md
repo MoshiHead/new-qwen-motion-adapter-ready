@@ -31,6 +31,10 @@ training data (offline only)
    (`Darknsu/qwen-motion-adapter-v1` → `final.pt`, checksum-verified), starts the avatar service,
    checks it with Aiden's own voice, starts Aiden connected to it and prints the URL: you talk, the
    avatar answers with lip-synced video. Manual wiring: `integration/qwen_duplex/README.md`.
+6. **Stream fast (everyday use):** **`notebooks/04_stream_fast.ipynb`** does only what streaming needs:
+   it installs and downloads what is missing (skipped on later runs on the same volume), starts the
+   avatar service and Aiden at the same time, and prints the link to a page that shows **only the
+   avatar** with **Start / Stop / Reconnect**. No tests or previews (use notebook 03 for diagnosis).
 
 Notebooks 1 and 2 clone this repository, install everything, use **all GPUs** automatically, log to
 `logs/` and resume after any interruption by simply running them again.
@@ -50,7 +54,8 @@ Notebooks 1 and 2 clone this repository, install everything, use **all GPUs** au
 ```
 notebooks/01_generate_dataset.ipynb   dataset generation (RunPod)
 notebooks/02_train_adapter.ipynb      adapter training + verification (RunPod)
-notebooks/03_stream_avatar_assistant.ipynb  Aiden voice assistant + avatar, live (RunPod)
+notebooks/03_stream_avatar_assistant.ipynb  Aiden voice assistant + avatar, live, with all checks (RunPod)
+notebooks/04_stream_fast.ipynb        Aiden + avatar, start only (avatar-only page, Start/Stop/Reconnect)
 scripts/
   setup_env.sh          Python 3.10 env in ./env (torch 2.8 / CUDA 12.8 + pinned production packages)
   prepare_teacher.sh    PersonaPlex + avatar weights, GPU probe, TensorRT decoder (needs HF_TOKEN)
@@ -73,7 +78,8 @@ src/imtalker/           IMTalker live-pipeline code the teacher imports
 src/moshi_pkg/          the PersonaPlex moshi package (also provides Mimi)
 tools/                  GPU probe, TensorRT builder, prompt synthesis, test question, live-server test
 tools/dev/              notebook generators (edit these, not the .ipynb): make_notebooks.py (01, 02),
-                        make_stream_notebook.py (03, built from the Qwen repo's aiden_runpod.ipynb)
+                        make_stream_notebook.py (03, built from the Qwen repo's aiden_runpod.ipynb),
+                        make_fast_stream_notebook.py (04, built from 03)
 integration/qwen_duplex the Qwen assistant files that talk to the avatar service (+ apply script)
 ```
 

@@ -7,7 +7,7 @@ Q="${1:?usage: apply_to_qwen_repo.sh /path/to/qwen_repo}"
 D="$Q/code/duplex"
 [ -f "$D/live_session.py" ] && [ -f "$D/server.py" ] || { echo "$D does not look like the Qwen duplex code"; exit 1; }
 ts="$(date +%Y%m%d-%H%M%S)"
-for f in avatar_sink.py live_session.py server.py page.html test_avatar_sink.py; do
+for f in avatar_sink.py live_session.py server.py page.html avatar_page.html test_avatar_sink.py; do
   if [ -f "$D/$f" ] && ! cmp -s "$HERE/qwen_duplex/$f" "$D/$f"; then
     cp "$D/$f" "$D/$f.bak-$ts"; echo "backup  $D/$f.bak-$ts"
   fi

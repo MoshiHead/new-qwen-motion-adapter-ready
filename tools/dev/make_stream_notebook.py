@@ -317,7 +317,7 @@ need = ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh", 
         "src/niloys/student/model.py", "src/niloys/student/renderer.py",
         "src/moshi_pkg/moshi/models/loaders.py", "tools/test_question.wav",
         "integration/apply_to_qwen_repo.sh"]
-BRIDGE = ["avatar_sink.py", "live_session.py", "server.py", "page.html", "test_avatar_sink.py"]
+BRIDGE = ["avatar_sink.py", "live_session.py", "server.py", "page.html", "avatar_page.html", "test_avatar_sink.py"]
 need += [f"integration/qwen_duplex/{f}" for f in BRIDGE]
 missing = [f for f in need if not (PROJECT / f).is_file()]
 if missing:
@@ -751,7 +751,7 @@ s3 = patch(texts[I_S3], "stop_aiden(quiet=True)          # an earlier Aiden serv
 s5 = patch(texts[I_S5], """    remote = sh_out(f"git -C '{REPO}' remote get-url origin")\n""",
            """    remote = sh_out(f"git -C '{REPO}' remote get-url origin")
     # Section 5b replaces the avatar bridge files: restore the committed ones so the update fast-forwards
-    sh(f"cd '{REPO}' && for f in avatar_sink.py live_session.py server.py page.html test_avatar_sink.py; do "
+    sh(f"cd '{REPO}' && for f in avatar_sink.py live_session.py server.py page.html avatar_page.html test_avatar_sink.py; do "
        f"if git ls-files --error-unmatch code/duplex/$f >/dev/null 2>&1; then git checkout -q -- code/duplex/$f; "
        f"else rm -f code/duplex/$f; fi; done; rm -f code/duplex/*.bak-*", check=False, quiet=True)
 """)
