@@ -38,6 +38,10 @@ class AudioMotionEngine:
     def __init__(self, student_ckpt: str, renderer_path: str, mimi_path: str, device: str = "cuda",
                  motion_gain: float | None = None, blend_frames: int = 6, warmup: bool = True):
         self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            # "cuda" -> "cuda:N": torch.cuda.set_device() (used by the service's producer
+            # thread) refuses a device without an index.
+            self.device = torch.device("cuda", torch.cuda.current_device())
         if self.device.type != "cuda":
             # The CUDA-graph student path and the fp16 renderer are CUDA-only.
             t19.STUDENT_GRAPH = False

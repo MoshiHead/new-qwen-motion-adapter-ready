@@ -171,6 +171,47 @@ class ServiceTests(unittest.TestCase):
         self.assertGreaterEqual(eng.blends, 1)
         self.assertGreaterEqual(svc.stats["muted_steps"], 1)
 
+    def _run_producer(self, svc, seconds):
+        svc.loop = None
+        svc.attach(object())
+        svc.set_viewer(True)
+        svc.thread = threading.Thread(target=svc.producer, daemon=True)
+        svc.thread.start()
+        svc.thread.join(seconds)
+        return svc.health()
+
+    def test_producer_errors_are_reported_not_silent(self):
+        class Flaky(FakeEngine):
+            total = 0
+
+            def step(self, pcm):
+                Flaky.total += 1
+                if Flaky.total in (4, 5):         # two failing steps, then it recovers
+                    raise RuntimeError("boom")
+                return super().step(pcm)
+        args = SimpleNamespace(max_queue_s=60, lead_steps=1, jpeg_quality=80, max_out_steps=10,
+                               report_s=60, max_errors=5)
+        svc = AvatarService(args, engine=Flaky())
+        svc.jpeg = lambda rgb: b"j"
+        h = self._run_producer(svc, 1.0)
+        svc.stop.set()
+        self.assertTrue(h["ok"] and h["ready"] and h["producer_alive"])
+        self.assertEqual(h["errors"], 2)
+        self.assertIn("boom", h["error"])
+        self.assertGreater(h["steps"], 0)          # it kept producing after the errors
+
+    def test_producer_startup_failure_is_fatal_and_visible(self):
+        class Broken(FakeEngine):
+            def render(self, motion):
+                raise ValueError("no renderer")
+        args = SimpleNamespace(max_queue_s=60, lead_steps=1, jpeg_quality=80, max_out_steps=10,
+                               report_s=60)
+        svc = AvatarService(args, engine=Broken())
+        h = self._run_producer(svc, 2.0)
+        self.assertFalse(h["ok"] or h["ready"] or h["producer_alive"])
+        self.assertIn("startup: ValueError: no renderer", h["error"])
+        self.assertEqual(h["steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

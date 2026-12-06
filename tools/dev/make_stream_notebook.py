@@ -252,6 +252,40 @@ def stop_avatar(quiet=False):
         (ok("Stopped: " + ", ".join(stopped)) if stopped else info("No running avatar service found."))
     return stopped
 
+def avatar_errors(max_lines=80):
+    """The avatar log's error reports (tracebacks, FATAL/ERROR lines), oldest first: the cause
+    is usually the FIRST traceback, which a plain log tail no longer shows."""
+    try:
+        lines = AVATAR_LOG.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    keep, in_tb = [], False
+    for l in lines:
+        if l.startswith("Traceback (most recent call last)") or "[qwen_avatar] ERROR" in l \
+                or "FATAL" in l:
+            in_tb = l.startswith("Traceback") or "ERROR in the producer" in l
+            keep.append(l)
+        elif in_tb:
+            keep.append(l)
+            if l and not l.startswith((" ", "Traceback")):   # "SomeError: message" ends a traceback
+                in_tb = False
+        if len(keep) >= max_lines:
+            break
+    return "\n".join(keep)
+
+def avatar_report(h=None, tail=30):
+    """Print what is known about a failing avatar service: health, first errors, log tail."""
+    h = h if h is not None else avatar_health()
+    if h:
+        print("health: " + json.dumps({k: h.get(k) for k in ("ok", "producer_alive", "ready", "error",
+              "steps", "errors", "agent", "viewer", "active", "segments")}))
+    else:
+        print("health: the service does not answer /health")
+    err = avatar_errors()
+    if err:
+        print("\n--- avatar service errors (first ones) ---\n" + err)
+    print(f"\n--- avatar service log (last {tail} lines) ---\n" + log_tail(AVATAR_LOG, tail))
+
 ok("Avatar helpers loaded (project folder %s)." % PROJECT)
 '''
 
@@ -486,7 +520,7 @@ print("ADAPTER " + json.dumps(r))
 A4_MD = r'''
 ## A4 · Start the avatar service
 
-Starts `scripts/serve.sh` (→ `qwen_avatar.service`) with the downloaded adapter on `127.0.0.1:AVATAR_PORT`, pinned to `AVATAR_GPU` (default: the GPU of Aiden's voice). It runs **detached** from the kernel (log: `aiden_runtime/logs/avatar_service.log`); closing the browser or restarting the kernel does not stop it (Section 17 does). The first start compiles CUDA graphs and warms the renderer (about 20–60 s).
+Starts `scripts/serve.sh` (→ `qwen_avatar.service`) with the downloaded adapter on `127.0.0.1:AVATAR_PORT`, pinned to `AVATAR_GPU` (default: the GPU of Aiden's voice). It runs **detached** from the kernel (log: `aiden_runtime/logs/avatar_service.log`); closing the browser or restarting the kernel does not stop it (Section 17 does). The first start compiles CUDA graphs and warms the renderer (about 20–60 s). The cell waits until the service's **producer thread** has pushed one full step (Mimi encoder → adapter → renderer → JPEG) through the real streaming path on the GPU (`"ready": true` in `/health`); if that fails it shows the error and stops here instead of later.
 '''
 
 A4 = r'''
@@ -523,14 +557,29 @@ else:
             fail(f"The avatar service exited (code {proc.returncode}); log above.")
         time.sleep(2)
     if not h:
-        print(log_tail(AVATAR_LOG, 60))
+        avatar_report(tail=60)
         fail("The avatar service did not answer /health within 10 min; log above.")
+    if "ready" not in h:
+        stop_avatar(quiet=True)
+        fail("This avatar project checkout is outdated (no producer self-test). Re-run Section 5b "
+             "to update it, then this cell.")
+    while not h.get("ready") and time.time() - t0 < 600:
+        if h.get("producer_alive") is False or proc.poll() is not None:
+            break
+        time.sleep(1)
+        h = avatar_health() or h
+    if not h.get("ready"):
+        avatar_report(h, tail=40)
+        stop_avatar(quiet=True)
+        fail("The avatar service started but its streaming thread failed: "
+             f"{h.get('error') or 'not ready within 10 min'}. Details above.")
     time.sleep(3)
     used = gpu_used_gb().get(gpu, 0.0) - before
-    ok(f"Avatar service up in {time.time() - t0:.0f} s on 127.0.0.1:{AVATAR_PORT}: lookahead "
+    ok(f"Avatar service up and streaming-ready in {time.time() - t0:.0f} s on 127.0.0.1:{AVATAR_PORT}: "
+       f"one step {h.get('self_test_ms')} ms, lookahead "
        f"{h.get('lookahead_ms')} ms, gain {h.get('gain')}, ≈ {max(used, 0):.1f} GB VRAM on GPU {gpu}")
     for l in log_tail(AVATAR_LOG, 40).splitlines():
-        if any(k in l for k in ("ready", "warm", "WARNING", "mimi", "Mimi")):
+        if any(k in l for k in ("ready", "warm", "WARNING", "ERROR", "mimi", "Mimi")):
             info(l.strip()[:200])
     save_avatar_state(gpu=gpu, port=AVATAR_PORT, started=time.strftime("%Y-%m-%d %H:%M:%S"))
 '''
@@ -538,7 +587,7 @@ else:
 A5_MD = r'''
 ## A5 · Avatar protocol check (exactly what Aiden's server does)
 
-`qwen_avatar.check_service` connects like Aiden's `avatar_sink.py`, sends a spoken clause (`QSPK`) and checks the returned A/V packets: **sample-exact audio, one frame per 40 ms, decodable JPEG frames, correct flags, real-time pacing, and barge-in cancel**. It runs twice: with the project's test question and with **Aiden's own Qwen3-TTS voice** recorded in Section 11. Run it before the Aiden server starts: the service accepts one agent, and a new connection replaces the old one.
+`qwen_avatar.check_service` connects like Aiden's `avatar_sink.py`, sends a spoken clause (`QSPK`) and checks the returned A/V packets: **sample-exact audio, one frame per 40 ms, decodable JPEG frames, correct flags, real-time pacing, and barge-in cancel**. It runs twice: with the project's test question and with **Aiden's own Qwen3-TTS voice** recorded in Section 11. Run it before the Aiden server starts: the service accepts one agent, and a new connection replaces the old one. Each check takes about 15 s and is **hard-limited to 4 minutes**; on failure the cell prints the service's own error report.
 '''
 
 A5 = r'''
@@ -546,8 +595,12 @@ header("Section A5 · Avatar protocol check")
 if not USE_AVATAR:
     info("USE_AVATAR=False: skipped.")
 else:
-    if not avatar_health():
+    h = avatar_health()
+    if not h:
         fail("The avatar service is not running: run Section A4.")
+    if not h.get("ok", True) or h.get("ready") is False:
+        avatar_report(h)
+        fail("The avatar service is running but cannot stream (details above): re-run Section A4.")
     wavs = [("project test question", PROJECT / "tools/test_question.wav")]
     if (TESTAUDIO / "request.wav").exists():
         wavs.append(("Aiden's Qwen3-TTS voice", TESTAUDIO / "request.wav"))
@@ -555,13 +608,16 @@ else:
         info("No Aiden test phrase yet (Section 11 makes it); checking with the project's test question only.")
     results = {}
     for label, wav in wavs:
-        rc, out = psh(f'"$PY" -u -m qwen_avatar.check_service --url ws://127.0.0.1:{AVATAR_PORT} '
-                      f'--wav {shlex.quote(str(wav))}', check=False, quiet=True)
-        verdict = next((l for l in out.splitlines() if l.startswith(("PASS", "FAIL"))), f"exit {rc}")
+        rc, out = psh(f'timeout -k 10 300 "$PY" -u -m qwen_avatar.check_service '
+                      f'--url ws://127.0.0.1:{AVATAR_PORT} --wav {shlex.quote(str(wav))} --timeout 240',
+                      check=False, quiet=True)
+        verdict = next((l for l in out.splitlines() if l.startswith(("PASS", "FAIL"))),
+                       "timed out" if rc in (124, 137) else f"exit {rc}")
         results[label] = verdict
         if rc != 0:
             print(out[-3000:])
-            print(log_tail(AVATAR_LOG, 30))
+            print()
+            avatar_report()
             fail(f"Avatar protocol check with the {label}: {verdict}")
         ok(f"{label}: {verdict}")
         for l in out.splitlines():
@@ -644,10 +700,16 @@ else:
            f" · GPU step p50 {h.get('gpu_step_ms_p50')} ms / p95 {h.get('gpu_step_ms_p95')} ms"
            f" · JPEG p50 {h.get('jpeg_ms_p50')} ms · resyncs {h.get('resyncs')}")
         info(json.dumps(h)[:600])
+        if h.get("error"):
+            warn(f"avatar producer error{'' if h.get('ok') else ' (FATAL: re-run Section A4)'}: "
+                 f"{h['error']} ({h.get('errors')} so far)")
     else:
         warn("The avatar service does not answer /health (Section A4 starts it).")
     info(f"adapter: {st.get('adapter_repo')} step {st.get('adapter_step')} sha256 {str(st.get('adapter_sha256'))[:16]}…"
          f" on GPU {st.get('gpu')}; last check: {st.get('check')}")
+    err = avatar_errors(40)
+    if err:
+        print("\n--- avatar service errors (first ones) ---\n" + err)
     print("\n--- avatar service log (last 25 lines) ---")
     print(log_tail(AVATAR_LOG, 25))
 '''
@@ -660,6 +722,8 @@ AV_TROUBLE = r'''
 | A3: *SHA-256 … expected …* | a new `final.pt` was uploaded to the same repository | set `ADAPTER_SHA256` to the new checksum (printed) or `""` |
 | A3: *trained with Mimi …* | `weights/mimi.safetensors` is not the Mimi the adapter was trained with | delete it and re-run A2 |
 | A4: service exits / CUDA out of memory | GPU full | stop other GPU programs; on 2 GPUs set `AVATAR_GPU` to the less used one |
+| A4: *streaming thread failed* / A5: *no packet of the clause came back* | the service's producer thread raised an error (shown under *avatar service errors*) | fix what the error names, re-run A4; the service now reports this in `/health` (`ready`, `error`) instead of stalling |
+| A5: *timed out* | the service accepts connections but does not answer | re-run A4 (it restarts the service), then A5 |
 | A5: *pace* failure | the GPU is busy (TTS comparison, another job) | re-run A5 when idle; `AVATAR_GPU` to another GPU |
 | 13b: not connected | the service was not running when Aiden started, or it was restarted | Section 16d; re-run A4, then Section 13 |
 | Section 14: *Avatar: … FAIL* | replies came as plain audio | Section 13b / 16d; the page still works with audio |

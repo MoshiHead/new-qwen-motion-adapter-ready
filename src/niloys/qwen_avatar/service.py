@@ -110,7 +110,14 @@ class AvatarService:
         self.frame_no = 0
         self.step_no = 0
         self.stats = {"steps": 0, "speech_steps": 0, "dropped_packets": 0, "cancels": 0,
-                      "muted_steps": 0, "segments": 0, "rejected": 0, "late_steps": 0}
+                      "muted_steps": 0, "segments": 0, "rejected": 0, "late_steps": 0, "errors": 0}
+        self.thread: threading.Thread | None = None
+        self.ready = False            # producer thread initialised and self-tested
+        self.fatal = False            # producer stopped for good (see self.error)
+        self.error: str | None = None
+        self.last_error_t: float | None = None
+        self.last_step_t: float | None = None
+        self.self_test_ms: float | None = None
         self.t_step = deque(maxlen=500)
         self.t_jpeg = deque(maxlen=500)
 
@@ -203,32 +210,84 @@ class AvatarService:
         self.delay.clear()
         self.pacer.reset()
 
-    def producer(self) -> None:
+    def _producer_init(self) -> None:
+        """Runs in the producer thread before serving: bind the engine's GPU to this thread
+        and push one step through the exact producer path (encode, student, render, JPEG),
+        so a problem shows up at startup, in the log and in /health, not as a silent stall."""
         dev = getattr(self.eng, "device", None)
         if getattr(dev, "type", "") == "cuda":
             import torch
-            torch.cuda.set_device(dev)
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+            torch.cuda.set_device(idx)
+        if getattr(self.args, "self_test", 1):
+            t0 = time.perf_counter()
+            motion = self.eng.step(np.zeros(TL.STEP, np.float32))
+            frames = self.eng.render(motion)
+            list(self.pool.map(self.jpeg, [frames[0], frames[1]]))
+            self.self_test_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        self._need_reset.set()                                 # the self-test step is discarded
+
+    def _fail(self, where: str, exc: BaseException) -> None:
+        import traceback
+        self.stats["errors"] += 1
+        self.error = f"{where}: {type(exc).__name__}: {exc}"
+        self.last_error_t = time.time()
+        if self.stats["errors"] <= 3 or self.stats["errors"] % 100 == 0:
+            print(f"[qwen_avatar] ERROR in the producer ({where}, error #{self.stats['errors']}):",
+                  flush=True)
+            traceback.print_exc()
+        else:
+            print(f"[qwen_avatar] ERROR #{self.stats['errors']}: {self.error}", flush=True)
+
+    def producer(self) -> None:
+        try:
+            self._producer_init()
+        except BaseException as e:                       # noqa: BLE001 - reported in /health
+            self._fail("startup", e)
+            self.fatal = True
+            print("[qwen_avatar] FATAL: the producer cannot run; the service will not stream "
+                  "(see the traceback above)", flush=True)
+            return
+        self.ready = True
+        print(f"[qwen_avatar] producer ready (self-test step {self.self_test_ms} ms)", flush=True)
+        consecutive = 0
         while not self.stop.is_set():
             if not self.active.wait(timeout=0.2):
                 continue
-            if self._need_reset.is_set():
-                self._need_reset.clear()
-                self._reset_stream()
-            wait = self.pacer.wait_s()
-            if wait > 0:
-                time.sleep(min(wait, 0.02))
-                continue
-            if wait < -self.pacer.period:
-                self.stats["late_steps"] += 1
-            self._apply_cancels()
-            t0 = time.perf_counter()
-            pcm_i16, tags = self.fifo.take_step()
-            motion = self.eng.step(TL.i16_to_f32(pcm_i16))
-            ready = self.delay.push(pcm_i16, tags)
-            self.step_no += 1
-            if ready is not None:
-                self._emit(motion, ready[0], ready[1], t0)
-            self.pacer.advance()
+            try:
+                self._producer_tick()
+                consecutive = 0
+            except Exception as e:                       # noqa: BLE001 - never die silently
+                consecutive += 1
+                self._fail("step", e)
+                self._need_reset.set()                   # start from a clean stream state
+                if consecutive >= getattr(self.args, "max_errors", 25):
+                    self.fatal = True
+                    print(f"[qwen_avatar] FATAL: {consecutive} failed steps in a row; "
+                          "the producer stops (see the tracebacks above)", flush=True)
+                    return
+                time.sleep(0.05)
+
+    def _producer_tick(self) -> None:
+        if self._need_reset.is_set():
+            self._need_reset.clear()
+            self._reset_stream()
+        wait = self.pacer.wait_s()
+        if wait > 0:
+            time.sleep(min(wait, 0.02))
+            return
+        if wait < -self.pacer.period:
+            self.stats["late_steps"] += 1
+        self._apply_cancels()
+        t0 = time.perf_counter()
+        pcm_i16, tags = self.fifo.take_step()
+        motion = self.eng.step(TL.i16_to_f32(pcm_i16))
+        ready = self.delay.push(pcm_i16, tags)
+        self.step_no += 1
+        if ready is not None:
+            self._emit(motion, ready[0], ready[1], t0)
+        self.last_step_t = time.time()
+        self.pacer.advance()
 
     def _emit(self, motion, pcm_i16: np.ndarray, tags, t0: float) -> None:
         frames = self.eng.render(motion)                       # [2,H,W,3]
@@ -255,7 +314,14 @@ class AvatarService:
     def health(self) -> dict:
         def pct(d, q):
             return round(float(np.percentile(list(d), q)), 2) if d else None
-        return {"ok": True, "agent": self.agent is not None, "viewer": self.viewer,
+        alive = self.thread is not None and self.thread.is_alive()
+        now = time.time()
+        return {"ok": bool(alive and not self.fatal), "producer_alive": alive,
+                "ready": self.ready and alive, "error": self.error,
+                "error_age_s": round(now - self.last_error_t, 1) if self.last_error_t else None,
+                "last_step_age_s": round(now - self.last_step_t, 1) if self.last_step_t else None,
+                "self_test_ms": self.self_test_ms,
+                "agent": self.agent is not None, "viewer": self.viewer,
                 "active": self.active.is_set(), "lookahead_ms": self.L * 80,
                 "lead_steps": self.args.lead_steps, "gain": self.eng.gain,
                 "fifo_s": round(self.fifo.queued_samples() / TL.SR, 2),
@@ -264,7 +330,7 @@ class AvatarService:
 
     def reporter(self) -> None:
         while not self.stop.wait(self.args.report_s):
-            if self.active.is_set():
+            if self.active.is_set() or self.fatal:
                 print("[qwen_avatar] " + json.dumps(self.health()), flush=True)
 
 
@@ -280,7 +346,8 @@ def build_app(svc: AvatarService):
         svc.out_q = asyncio.Queue()
         svc.send_lock = asyncio.Lock()
         asyncio.create_task(svc.sender())
-        threading.Thread(target=svc.producer, name="avatar-producer", daemon=True).start()
+        svc.thread = threading.Thread(target=svc.producer, name="avatar-producer", daemon=True)
+        svc.thread.start()
         threading.Thread(target=svc.reporter, name="avatar-report", daemon=True).start()
 
     @app.on_event("shutdown")
@@ -305,7 +372,8 @@ def build_app(svc: AvatarService):
         try:
             await svc.send_json(ws, {"type": "hello", "sample_rate": TL.SR, "step_ms": 80, "fps": 25,
                                      "lookahead_ms": svc.L * 80, "lead_steps": svc.args.lead_steps,
-                                     "gain": svc.eng.gain})
+                                     "gain": svc.eng.gain, "ready": svc.ready,
+                                     "error": svc.error if svc.fatal else None})
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":
@@ -357,6 +425,10 @@ def main():
     ap.add_argument("--max_queue_s", type=float, default=120.0)
     ap.add_argument("--max_out_steps", type=int, default=25, help="outgoing backlog cap (steps)")
     ap.add_argument("--report_s", type=float, default=10.0)
+    ap.add_argument("--max_errors", type=int, default=25,
+                    help="stop the producer after this many failed steps in a row")
+    ap.add_argument("--self_test", type=int, default=1,
+                    help="1: run one step through the producer path at startup")
     a = ap.parse_args()
     if a.port == 8998:
         raise SystemExit("port 8998 is reserved for the production server")

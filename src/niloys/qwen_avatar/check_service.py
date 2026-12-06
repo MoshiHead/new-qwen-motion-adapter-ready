@@ -9,6 +9,8 @@ What the Qwen voice assistant does (code/duplex/avatar_sink.py), step by step:
   4. barge-in: send a long clause, then {"type":"cancel","epoch":E}; its packets must stop
 Checks: the returned audio is sample-exact, one frame per 40 ms, frames decode, epochs and
 flags are right, the service keeps real time, and cancel takes effect. Exit code 0 = PASS.
+The whole check is bounded by --timeout seconds (exit code 2 if it runs out); before it
+starts, /health must show the service's producer ready (it prints the producer's error if not).
 """
 from __future__ import annotations
 
@@ -16,7 +18,9 @@ import argparse
 import asyncio
 import io
 import json
+import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -36,6 +40,47 @@ def decode_ok(jpeg: bytes) -> tuple[bool, tuple]:
         return False, ()
 
 
+def http_url(ws_url: str) -> str:
+    return ws_url.rstrip("/").replace("ws://", "http://", 1).replace("wss://", "https://", 1)
+
+
+async def get_health(http, a) -> dict | None:
+    import aiohttp
+    try:
+        async with http.get(http_url(a.url) + "/health", timeout=aiohttp.ClientTimeout(total=5)) as r:
+            return await r.json()
+    except Exception:
+        return None
+
+
+def explain(h: dict | None) -> None:
+    if h is None:
+        print("  service /health does not answer")
+        return
+    print("  service health: " + json.dumps({k: h.get(k) for k in (
+        "ok", "producer_alive", "ready", "error", "steps", "errors", "active", "gpu_step_ms_p50")}))
+    if h.get("error"):
+        print(f"  service error: {h['error']}  (full traceback in the service log)")
+
+
+async def wait_ready(http, a) -> bool:
+    t_end = time.time() + a.ready_timeout
+    h = None
+    while time.time() < t_end:
+        h = await get_health(http, a)
+        if h is not None:
+            if "ready" not in h:                     # an older service without the flag
+                return True
+            if h.get("ready"):
+                return True
+            if h.get("producer_alive") is False and h.get("error"):
+                break                                # the producer is dead: no point waiting
+        await asyncio.sleep(1.0)
+    print("FAIL: the avatar service's producer is not ready")
+    explain(h)
+    return False
+
+
 async def run(a) -> int:
     import aiohttp
     from qwen_avatar.features import load_audio
@@ -43,17 +88,29 @@ async def run(a) -> int:
     clause = (np.clip(pcm, -1, 1) * 32767).astype(np.int16)
     fails, notes = [], []
     async with aiohttp.ClientSession() as http:
+        if not await wait_ready(http, a):
+            return 1
         async with http.ws_connect(a.url.rstrip("/") + "/ws/agent", max_msg_size=0) as ws:
             hello = None
             t_end = time.time() + 30
             while hello is None and time.time() < t_end:
-                msg = await ws.receive(timeout=30)
+                try:
+                    msg = await ws.receive(timeout=max(t_end - time.time(), 0.1))
+                except asyncio.TimeoutError:
+                    break
+                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                                aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                    break
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     d = json.loads(msg.data)
                     if d.get("type") == "hello":
                         hello = d
             if not hello:
                 print("FAIL: no hello from the service")
+                explain(await get_health(http, a))
+                return 1
+            if hello.get("error"):
+                print(f"FAIL: the service reports a producer error: {hello['error']}")
                 return 1
             print(f"hello: lookahead {hello.get('lookahead_ms')} ms, gain {hello.get('gain')}, "
                   f"lead {hello.get('lead_steps')} steps")
@@ -68,7 +125,14 @@ async def run(a) -> int:
             idle_before = 0
             deadline = time.time() + a.seconds * a.realtime_tol + 15
             while time.time() < deadline:
-                msg = await ws.receive(timeout=deadline - time.time())
+                try:
+                    msg = await ws.receive(timeout=max(deadline - time.time(), 0.1))
+                except asyncio.TimeoutError:
+                    break
+                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                                aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                    fails.append(f"the service closed the connection ({msg.type.name})")
+                    break
                 if msg.type != aiohttp.WSMsgType.BINARY:
                     continue
                 p = TL.parse_packet(msg.data)
@@ -91,7 +155,10 @@ async def run(a) -> int:
                     last_at = time.time()
                     break
             if not got:
-                print("FAIL: no packet of the clause came back")
+                print("FAIL: no packet of the clause came back"
+                      + (f" ({'; '.join(fails)})" if fails else "")
+                      + f"; {idle_before} idle packets arrived")
+                explain(await get_health(http, a))
                 return 1
             audio = np.frombuffer(b"".join(p["pcm"] for p in got), dtype=np.int16)
             want = np.concatenate([clause, np.zeros((-clause.size) % TL.HALF, np.int16)])
@@ -131,6 +198,10 @@ async def run(a) -> int:
                     msg = await ws.receive(timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
+                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
+                                aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                    fails.append(f"the service closed the connection ({msg.type.name})")
+                    break
                 if msg.type != aiohttp.WSMsgType.BINARY:
                     continue
                 p = TL.parse_packet(msg.data)
@@ -150,7 +221,12 @@ async def run(a) -> int:
                 fails.append("long clause produced too few packets to test cancel")
             elif n_after > limit:
                 fails.append(f"{n_after} packets of a cancelled reply still arrived")
-            await ws.send_str(json.dumps({"type": "viewer", "on": False}))
+            try:
+                await ws.send_str(json.dumps({"type": "viewer", "on": False}))
+            except Exception:
+                pass
+        if fails:
+            explain(await get_health(http, a))
     for n in notes:
         print(n)
     if fails:
@@ -168,8 +244,24 @@ def main():
     ap.add_argument("--realtime_tol", type=float, default=1.3,
                     help="max delivery time / audio time (raise it for CPU-only tests)")
     ap.add_argument("--cancel_slack_s", type=float, default=0.6)
+    ap.add_argument("--ready_timeout", type=float, default=120.0,
+                    help="seconds to wait for the service's producer to be ready")
+    ap.add_argument("--timeout", type=float, default=240.0, help="hard limit for the whole check")
     a = ap.parse_args()
-    sys.exit(asyncio.run(run(a)))
+
+    def watchdog():                              # even if the event loop itself is stuck
+        time.sleep(a.timeout + 20)
+        print(f"FAIL: the check did not finish within {a.timeout + 20:.0f} s", flush=True)
+        os._exit(2)
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    async def bounded() -> int:
+        try:
+            return await asyncio.wait_for(run(a), a.timeout)
+        except asyncio.TimeoutError:
+            print(f"FAIL: the check did not finish within {a.timeout:.0f} s")
+            return 2
+    sys.exit(asyncio.run(bounded()))
 
 
 if __name__ == "__main__":
