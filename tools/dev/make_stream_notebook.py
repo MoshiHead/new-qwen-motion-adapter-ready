@@ -677,7 +677,13 @@ else:
             break
         time.sleep(2)
     if line and h and h.get("agent"):
-        ok("Aiden's server is connected to the avatar service: " + line.strip()[:200])
+        ok("Aiden's server is connected to the avatar service (internal link, not for the browser): "
+           + line.strip()[:200])
+        url = (globals().get("ACCESS") or {}).get("origin")
+        if url:
+            ok(f"OPEN THIS LINK to talk to Aiden with the avatar:  {url}")
+        info("The avatar video reaches your browser through Aiden's page (port %s). Port %s is the "
+             "internal avatar feed: do not expose it publicly." % (PORT, AVATAR_PORT))
     else:
         print(log_tail(AVATAR_LOG, 30))
         warn("Aiden's server has not connected to the avatar service (avatar log above). Replies use "
